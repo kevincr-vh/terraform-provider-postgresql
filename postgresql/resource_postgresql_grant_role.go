@@ -1,6 +1,7 @@
 package postgresql
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -32,6 +33,8 @@ func resourcePostgreSQLGrantRole() *schema.Resource {
 		Read:   PGResourceFunc(resourcePostgreSQLGrantRoleRead),
 		Delete: PGResourceFunc(resourcePostgreSQLGrantRoleDelete),
 
+		CustomizeDiff: resourcePostgreSQLGrantRolePlannedSQL,
+
 		Schema: map[string]*schema.Schema{
 			"role": {
 				Type:        schema.TypeString,
@@ -52,8 +55,41 @@ func resourcePostgreSQLGrantRole() *schema.Resource {
 				Default:     false,
 				Description: "Permit the grant recipient to grant it to others",
 			},
+			"planned_sql": plannedSQLSchema(),
 		},
 	}
+}
+
+// resourcePostgreSQLGrantRolePlannedSQL renders the revoke/grant statements the
+// create path will run and stamps them onto planned_sql. Every attribute here
+// is ForceNew, so any change is a create (or replace) — the create path always
+// revokes before granting.
+func resourcePostgreSQLGrantRolePlannedSQL(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	keys := []string{"role", "grant_role", "with_admin_option"}
+
+	if d.Id() != "" {
+		changed := false
+		for _, k := range keys {
+			if d.HasChange(k) {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return nil
+		}
+	}
+
+	if !allNewValuesKnown(d, keys...) {
+		return d.SetNewComputed(plannedSQLKey)
+	}
+
+	statements := []string{
+		createRevokeRoleQuery(d.Get),
+		createGrantRoleQuery(d.Get),
+	}
+
+	return d.SetNew(plannedSQLKey, statements)
 }
 
 func resourcePostgreSQLGrantRoleRead(db *DBConnection, d *schema.ResourceData) error {
@@ -155,25 +191,25 @@ func readGrantRole(db QueryAble, d *schema.ResourceData) error {
 	return nil
 }
 
-func createGrantRoleQuery(d *schema.ResourceData) string {
-	grantRole, _ := d.Get("grant_role").(string)
-	role, _ := d.Get("role").(string)
+func createGrantRoleQuery(getter ResourceSchemeGetter) string {
+	grantRole, _ := getter("grant_role").(string)
+	role, _ := getter("role").(string)
 
 	query := fmt.Sprintf(
 		"GRANT %s TO %s",
 		pq.QuoteIdentifier(grantRole),
 		pq.QuoteIdentifier(role),
 	)
-	if wao, _ := d.Get("with_admin_option").(bool); wao {
+	if wao, _ := getter("with_admin_option").(bool); wao {
 		query = query + " WITH ADMIN OPTION"
 	}
 
 	return query
 }
 
-func createRevokeRoleQuery(d *schema.ResourceData) string {
-	grantRole, _ := d.Get("grant_role").(string)
-	role, _ := d.Get("role").(string)
+func createRevokeRoleQuery(getter ResourceSchemeGetter) string {
+	grantRole, _ := getter("grant_role").(string)
+	role, _ := getter("role").(string)
 
 	return fmt.Sprintf(
 		"REVOKE %s FROM %s",
@@ -183,7 +219,7 @@ func createRevokeRoleQuery(d *schema.ResourceData) string {
 }
 
 func grantRole(txn *sql.Tx, d *schema.ResourceData) error {
-	query := createGrantRoleQuery(d)
+	query := createGrantRoleQuery(d.Get)
 	if _, err := txn.Exec(query); err != nil {
 		return fmt.Errorf("could not execute grant query: %w", err)
 	}
@@ -191,7 +227,7 @@ func grantRole(txn *sql.Tx, d *schema.ResourceData) error {
 }
 
 func revokeRole(txn *sql.Tx, d *schema.ResourceData) error {
-	query := createRevokeRoleQuery(d)
+	query := createRevokeRoleQuery(d.Get)
 	if _, err := txn.Exec(query); err != nil {
 		return fmt.Errorf("could not execute revoke query: %w", err)
 	}

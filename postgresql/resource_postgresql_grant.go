@@ -1,6 +1,7 @@
 package postgresql
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -43,6 +44,8 @@ func resourcePostgreSQLGrant() *schema.Resource {
 		Update: PGResourceFunc(resourcePostgreSQLGrantUpdate),
 		Read:   PGResourceFunc(resourcePostgreSQLGrantRead),
 		Delete: PGResourceFunc(resourcePostgreSQLGrantDelete),
+
+		CustomizeDiff: resourcePostgreSQLGrantPlannedSQL,
 
 		Schema: map[string]*schema.Schema{
 			"role": {
@@ -100,8 +103,64 @@ func resourcePostgreSQLGrant() *schema.Resource {
 				Default:     false,
 				Description: "Permit the grant recipient to grant it to others",
 			},
+			"planned_sql": plannedSQLSchema(),
 		},
 	}
+}
+
+// resourcePostgreSQLGrantPlannedSQL renders the revoke/grant statements this
+// resource will run on apply and stamps them onto the read-only planned_sql
+// attribute. It reuses createRevokeQuery / createGrantQuery so the rendered SQL
+// is identical to what resourcePostgreSQLGrantCreateOrUpdate executes.
+func resourcePostgreSQLGrantPlannedSQL(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	keys := []string{"role", "database", "schema", "object_type", "objects", "columns", "privileges", "with_grant_option"}
+
+	isCreate := d.Id() == ""
+	isReplace := false
+	for _, k := range keys {
+		if k == "privileges" {
+			// privileges is the only attribute that triggers an in-place update;
+			// every other change forces replacement.
+			continue
+		}
+		if d.HasChange(k) {
+			isReplace = true
+			break
+		}
+	}
+
+	// On an existing resource that is not being replaced, the only thing that
+	// can change is `privileges`. If it did not change, leave planned_sql as-is
+	// so unchanged resources don't show a perpetual diff.
+	if !isCreate && !isReplace && !d.HasChange("privileges") {
+		return nil
+	}
+
+	if !allNewValuesKnown(d, keys...) {
+		return d.SetNewComputed(plannedSQLKey)
+	}
+
+	privileges := []string{}
+	for _, priv := range d.Get("privileges").(*schema.Set).List() {
+		privileges = append(privileges, priv.(string))
+	}
+
+	// A pure in-place update revokes the previously-granted privileges before
+	// granting the new set; create/replace revokes the current values.
+	revokeGetter := ResourceSchemeGetter(d.Get)
+	if !isCreate && !isReplace {
+		revokeGetter = previousValueGetter(d)
+	}
+
+	statements := []string{}
+	if revoke := createRevokeQuery(revokeGetter); revoke != "" {
+		statements = append(statements, revoke)
+	}
+	if len(privileges) > 0 {
+		statements = append(statements, createGrantQuery(d.Get, privileges))
+	}
+
+	return d.SetNew(plannedSQLKey, statements)
 }
 
 func resourcePostgreSQLGrantRead(db *DBConnection, d *schema.ResourceData) error {
@@ -536,71 +595,71 @@ GROUP BY pg_class.relname
 	return nil
 }
 
-func createGrantQuery(d *schema.ResourceData, privileges []string) string {
+func createGrantQuery(getter ResourceSchemeGetter, privileges []string) string {
 	var query string
 
-	switch strings.ToUpper(d.Get("object_type").(string)) {
+	switch strings.ToUpper(getter("object_type").(string)) {
 	case "DATABASE":
 		query = fmt.Sprintf(
 			"GRANT %s ON DATABASE %s TO %s",
 			strings.Join(privileges, ","),
-			pq.QuoteIdentifier(d.Get("database").(string)),
-			pq.QuoteIdentifier(d.Get("role").(string)),
+			pq.QuoteIdentifier(getter("database").(string)),
+			pq.QuoteIdentifier(getter("role").(string)),
 		)
 	case "SCHEMA":
 		query = fmt.Sprintf(
 			"GRANT %s ON SCHEMA %s TO %s",
 			strings.Join(privileges, ","),
-			pq.QuoteIdentifier(d.Get("schema").(string)),
-			pq.QuoteIdentifier(d.Get("role").(string)),
+			pq.QuoteIdentifier(getter("schema").(string)),
+			pq.QuoteIdentifier(getter("role").(string)),
 		)
 	case "FOREIGN_DATA_WRAPPER":
-		fdwName := d.Get("objects").(*schema.Set).List()[0]
+		fdwName := getter("objects").(*schema.Set).List()[0]
 		query = fmt.Sprintf(
 			"GRANT %s ON FOREIGN DATA WRAPPER %s TO %s",
 			strings.Join(privileges, ","),
 			pq.QuoteIdentifier(fdwName.(string)),
-			pq.QuoteIdentifier(d.Get("role").(string)),
+			pq.QuoteIdentifier(getter("role").(string)),
 		)
 	case "FOREIGN_SERVER":
-		srvName := d.Get("objects").(*schema.Set).List()[0]
+		srvName := getter("objects").(*schema.Set).List()[0]
 		query = fmt.Sprintf(
 			"GRANT %s ON FOREIGN SERVER %s TO %s",
 			strings.Join(privileges, ","),
 			pq.QuoteIdentifier(srvName.(string)),
-			pq.QuoteIdentifier(d.Get("role").(string)),
+			pq.QuoteIdentifier(getter("role").(string)),
 		)
 	case "COLUMN":
-		objects := d.Get("objects").(*schema.Set)
+		objects := getter("objects").(*schema.Set)
 		query = fmt.Sprintf(
 			"GRANT %s (%s) ON TABLE %s TO %s",
 			strings.Join(privileges, ","),
-			setToPgIdentListWithoutSchema(d.Get("columns").(*schema.Set)),
-			setToPgIdentList(d.Get("schema").(string), objects),
-			pq.QuoteIdentifier(d.Get("role").(string)),
+			setToPgIdentListWithoutSchema(getter("columns").(*schema.Set)),
+			setToPgIdentList(getter("schema").(string), objects),
+			pq.QuoteIdentifier(getter("role").(string)),
 		)
 	case "TABLE", "SEQUENCE", "FUNCTION", "PROCEDURE", "ROUTINE":
-		objects := d.Get("objects").(*schema.Set)
+		objects := getter("objects").(*schema.Set)
 		if objects.Len() > 0 {
 			query = fmt.Sprintf(
 				"GRANT %s ON %s %s TO %s",
 				strings.Join(privileges, ","),
-				strings.ToUpper(d.Get("object_type").(string)),
-				setToPgIdentList(d.Get("schema").(string), objects),
-				pq.QuoteIdentifier(d.Get("role").(string)),
+				strings.ToUpper(getter("object_type").(string)),
+				setToPgIdentList(getter("schema").(string), objects),
+				pq.QuoteIdentifier(getter("role").(string)),
 			)
 		} else {
 			query = fmt.Sprintf(
 				"GRANT %s ON ALL %sS IN SCHEMA %s TO %s",
 				strings.Join(privileges, ","),
-				strings.ToUpper(d.Get("object_type").(string)),
-				pq.QuoteIdentifier(d.Get("schema").(string)),
-				pq.QuoteIdentifier(d.Get("role").(string)),
+				strings.ToUpper(getter("object_type").(string)),
+				pq.QuoteIdentifier(getter("schema").(string)),
+				pq.QuoteIdentifier(getter("role").(string)),
 			)
 		}
 	}
 
-	if d.Get("with_grant_option").(bool) {
+	if getter("with_grant_option").(bool) {
 		query = query + " WITH GRANT OPTION"
 	}
 
@@ -699,7 +758,7 @@ func grantRolePrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 		return nil
 	}
 
-	query := createGrantQuery(d, privileges)
+	query := createGrantQuery(d.Get, privileges)
 
 	_, err := txn.Exec(query)
 	return err

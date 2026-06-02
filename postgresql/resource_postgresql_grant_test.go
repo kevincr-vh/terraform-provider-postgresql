@@ -170,7 +170,7 @@ func TestCreateGrantQuery(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		out := createGrantQuery(c.resource, c.privileges)
+		out := createGrantQuery(c.resource.Get, c.privileges)
 		if out != c.expected {
 			t.Fatalf("error matching output and expected: %#v vs %#v", out, c.expected)
 		}

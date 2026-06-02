@@ -46,7 +46,7 @@ func TestCreateGrantRoleQuery(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		out := createGrantRoleQuery(schema.TestResourceDataRaw(t, resourcePostgreSQLGrantRole().Schema, c.resource))
+		out := createGrantRoleQuery(schema.TestResourceDataRaw(t, resourcePostgreSQLGrantRole().Schema, c.resource).Get)
 		if out != c.expected {
 			t.Fatalf("error matching output and expected: %#v vs %#v", out, c.expected)
 		}
@@ -85,7 +85,7 @@ func TestRevokeRoleQuery(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		out := createRevokeRoleQuery(schema.TestResourceDataRaw(t, resourcePostgreSQLGrantRole().Schema, c.resource))
+		out := createRevokeRoleQuery(schema.TestResourceDataRaw(t, resourcePostgreSQLGrantRole().Schema, c.resource).Get)
 		if out != expected {
 			t.Fatalf("error matching output and expected: %#v vs %#v", out, expected)
 		}

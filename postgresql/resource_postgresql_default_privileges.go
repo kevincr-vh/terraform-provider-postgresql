@@ -1,6 +1,7 @@
 package postgresql
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -19,6 +20,8 @@ func resourcePostgreSQLDefaultPrivileges() *schema.Resource {
 		Update: PGResourceFunc(resourcePostgreSQLDefaultPrivilegesCreate),
 		Read:   PGResourceFunc(resourcePostgreSQLDefaultPrivilegesRead),
 		Delete: PGResourceFunc(resourcePostgreSQLDefaultPrivilegesDelete),
+
+		CustomizeDiff: resourcePostgreSQLDefaultPrivilegesPlannedSQL,
 
 		Schema: map[string]*schema.Schema{
 			"role": {
@@ -73,8 +76,50 @@ func resourcePostgreSQLDefaultPrivileges() *schema.Resource {
 				Default:     false,
 				Description: "Permit the grant recipient to grant it to others",
 			},
+			"planned_sql": plannedSQLSchema(),
 		},
 	}
+}
+
+// resourcePostgreSQLDefaultPrivilegesPlannedSQL renders the ALTER DEFAULT
+// PRIVILEGES revoke/grant statements the create path will run and stamps them
+// onto planned_sql. The create path always revokes all default privileges
+// before granting, using the current values (it does not diff against the
+// previous set), so we render with the new values here too.
+func resourcePostgreSQLDefaultPrivilegesPlannedSQL(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	keys := []string{"role", "database", "owner", "schema", "object_type", "privileges", "with_grant_option"}
+
+	isCreate := d.Id() == ""
+	isReplace := false
+	for _, k := range keys {
+		if k == "privileges" {
+			continue
+		}
+		if d.HasChange(k) {
+			isReplace = true
+			break
+		}
+	}
+
+	if !isCreate && !isReplace && !d.HasChange("privileges") {
+		return nil
+	}
+
+	if !allNewValuesKnown(d, keys...) {
+		return d.SetNewComputed(plannedSQLKey)
+	}
+
+	privileges := []string{}
+	for _, priv := range d.Get("privileges").(*schema.Set).List() {
+		privileges = append(privileges, priv.(string))
+	}
+
+	statements := []string{createDefaultPrivilegesRevokeQuery(d.Get)}
+	if len(privileges) > 0 {
+		statements = append(statements, createDefaultPrivilegesGrantQuery(d.Get, privileges))
+	}
+
+	return d.SetNew(plannedSQLKey, statements)
 }
 
 func resourcePostgreSQLDefaultPrivilegesRead(db *DBConnection, d *schema.ResourceData) error {
@@ -293,10 +338,48 @@ func readRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 	return nil
 }
 
-func grantRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
-	role := d.Get("role").(string)
-	pgSchema := d.Get("schema").(string)
+// createDefaultPrivilegesGrantQuery builds the ALTER DEFAULT PRIVILEGES ... GRANT
+// statement. Extracted from grantRoleDefaultPrivileges so it can also be rendered
+// at plan time into planned_sql.
+func createDefaultPrivilegesGrantQuery(getter ResourceSchemeGetter, privileges []string) string {
+	var inSchema string
+	if pgSchema := getter("schema").(string); pgSchema != "" {
+		inSchema = fmt.Sprintf("IN SCHEMA %s", pq.QuoteIdentifier(pgSchema))
+	}
 
+	query := fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s %s GRANT %s ON %sS TO %s",
+		pq.QuoteIdentifier(getter("owner").(string)),
+		inSchema,
+		strings.Join(privileges, ","),
+		strings.ToUpper(getter("object_type").(string)),
+		pq.QuoteIdentifier(getter("role").(string)),
+	)
+
+	if getter("with_grant_option").(bool) {
+		query = query + " WITH GRANT OPTION"
+	}
+
+	return query
+}
+
+// createDefaultPrivilegesRevokeQuery builds the ALTER DEFAULT PRIVILEGES ... REVOKE
+// statement. Extracted from revokeRoleDefaultPrivileges for plan-time rendering.
+func createDefaultPrivilegesRevokeQuery(getter ResourceSchemeGetter) string {
+	var inSchema string
+	if pgSchema := getter("schema").(string); pgSchema != "" {
+		inSchema = fmt.Sprintf("IN SCHEMA %s", pq.QuoteIdentifier(pgSchema))
+	}
+
+	return fmt.Sprintf(
+		"ALTER DEFAULT PRIVILEGES FOR ROLE %s %s REVOKE ALL ON %sS FROM %s",
+		pq.QuoteIdentifier(getter("owner").(string)),
+		inSchema,
+		strings.ToUpper(getter("object_type").(string)),
+		pq.QuoteIdentifier(getter("role").(string)),
+	)
+}
+
+func grantRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 	privileges := []string{}
 	for _, priv := range d.Get("privileges").(*schema.Set).List() {
 		privileges = append(privileges, priv.(string))
@@ -307,29 +390,9 @@ func grantRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 		return nil
 	}
 
-	var inSchema string
+	query := createDefaultPrivilegesGrantQuery(d.Get, privileges)
 
-	// If a schema is specified we need to build the part of the query string to action this
-	if pgSchema != "" {
-		inSchema = fmt.Sprintf("IN SCHEMA %s", pq.QuoteIdentifier(pgSchema))
-	}
-
-	query := fmt.Sprintf("ALTER DEFAULT PRIVILEGES FOR ROLE %s %s GRANT %s ON %sS TO %s",
-		pq.QuoteIdentifier(d.Get("owner").(string)),
-		inSchema,
-		strings.Join(privileges, ","),
-		strings.ToUpper(d.Get("object_type").(string)),
-		pq.QuoteIdentifier(role),
-	)
-
-	if d.Get("with_grant_option").(bool) {
-		query = query + " WITH GRANT OPTION"
-	}
-
-	_, err := txn.Exec(
-		query,
-	)
-	if err != nil {
+	if _, err := txn.Exec(query); err != nil {
 		return fmt.Errorf("could not alter default privileges: %w", err)
 	}
 
@@ -337,21 +400,7 @@ func grantRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 }
 
 func revokeRoleDefaultPrivileges(txn *sql.Tx, d *schema.ResourceData) error {
-	pgSchema := d.Get("schema").(string)
-
-	var inSchema string
-
-	// If a schema is specified we need to build the part of the query string to action this
-	if pgSchema != "" {
-		inSchema = fmt.Sprintf("IN SCHEMA %s", pq.QuoteIdentifier(pgSchema))
-	}
-	query := fmt.Sprintf(
-		"ALTER DEFAULT PRIVILEGES FOR ROLE %s %s REVOKE ALL ON %sS FROM %s",
-		pq.QuoteIdentifier(d.Get("owner").(string)),
-		inSchema,
-		strings.ToUpper(d.Get("object_type").(string)),
-		pq.QuoteIdentifier(d.Get("role").(string)),
-	)
+	query := createDefaultPrivilegesRevokeQuery(d.Get)
 
 	if _, err := txn.Exec(query); err != nil {
 		return fmt.Errorf("could not revoke default privileges: %w", err)
