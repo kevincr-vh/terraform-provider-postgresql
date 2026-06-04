@@ -30,6 +30,15 @@ WHERE
 func resourcePostgreSQLGrantRole() *schema.Resource {
 	return &schema.Resource{
 		Create: PGResourceFunc(resourcePostgreSQLGrantRoleCreate),
+		// planned_sql is Computed and NOT ForceNew, so a diff that only touches
+		// it (e.g. the one-time backfill when an existing resource gains the
+		// attribute on a provider upgrade) is an in-place update. Without an
+		// Update func, Terraform core rejects it with "doesn't support update".
+		// Create revokes-then-grants in one transaction, so it is idempotent and
+		// safe to reuse here — same pattern as postgresql_default_privileges. The
+		// real attributes are all ForceNew, so genuine changes still force replace
+		// and this only ever runs for the planned_sql-only diff.
+		Update: PGResourceFunc(resourcePostgreSQLGrantRoleCreate),
 		Read:   PGResourceFunc(resourcePostgreSQLGrantRoleRead),
 		Delete: PGResourceFunc(resourcePostgreSQLGrantRoleDelete),
 
@@ -61,9 +70,10 @@ func resourcePostgreSQLGrantRole() *schema.Resource {
 }
 
 // resourcePostgreSQLGrantRolePlannedSQL renders the revoke/grant statements the
-// create path will run and stamps them onto planned_sql. Every attribute here
-// is ForceNew, so any change is a create (or replace) — the create path always
-// revokes before granting.
+// create path will run and stamps them onto planned_sql. The real attributes
+// (role, grant_role, with_admin_option) are all ForceNew, so any change to them
+// is a create/replace — the create path always revokes before granting. A diff
+// that touches only planned_sql is handled by the Update func (see above).
 func resourcePostgreSQLGrantRolePlannedSQL(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
 	keys := []string{"role", "grant_role", "with_admin_option"}
 
