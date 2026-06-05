@@ -30,14 +30,20 @@ WHERE
 func resourcePostgreSQLGrantRole() *schema.Resource {
 	return &schema.Resource{
 		Create: PGResourceFunc(resourcePostgreSQLGrantRoleCreate),
-		// planned_sql is Computed and NOT ForceNew, so a diff that only touches
-		// it (e.g. the one-time backfill when an existing resource gains the
-		// attribute on a provider upgrade) is an in-place update. Without an
-		// Update func, Terraform core rejects it with "doesn't support update".
+		// with_admin_option is an in-place-updatable attribute (admin option can
+		// be toggled with GRANT ... WITH ADMIN OPTION / REVOKE ADMIN OPTION FOR
+		// without dropping the membership), so the Update func is reused for it.
 		// Create revokes-then-grants in one transaction, so it is idempotent and
-		// safe to reuse here — same pattern as postgresql_default_privileges. The
-		// real attributes are all ForceNew, so genuine changes still force replace
-		// and this only ever runs for the planned_sql-only diff.
+		// safe to reuse here — same pattern as postgresql_default_privileges.
+		//
+		// The Update func is also what lets a planned_sql-only diff (the one-time
+		// backfill when an existing resource gains the Computed attribute on a
+		// provider upgrade) apply in place: planned_sql is Computed and NOT
+		// ForceNew, and without an Update func Terraform core rejects that diff
+		// with "doesn't support update". Note the SDK's InternalValidate requires
+		// at least one genuinely updatable (non-ForceNew, non-Computed) field for
+		// the Update func to be allowed at all — with_admin_option provides it;
+		// role and grant_role remain ForceNew so renaming either forces replace.
 		Update: PGResourceFunc(resourcePostgreSQLGrantRoleCreate),
 		Read:   PGResourceFunc(resourcePostgreSQLGrantRoleRead),
 		Delete: PGResourceFunc(resourcePostgreSQLGrantRoleDelete),
@@ -58,10 +64,12 @@ func resourcePostgreSQLGrantRole() *schema.Resource {
 				Description: "The name of the role that is granted to role",
 			},
 			"with_admin_option": {
-				Type:        schema.TypeBool,
-				Optional:    true,
-				ForceNew:    true,
-				Default:     false,
+				Type:     schema.TypeBool,
+				Optional: true,
+				Default:  false,
+				// Not ForceNew: admin option toggles in place via the revoke/grant
+				// Update path, and it is also the updatable field that makes the
+				// Update func valid under the SDK's InternalValidate (see above).
 				Description: "Permit the grant recipient to grant it to others",
 			},
 			"planned_sql": plannedSQLSchema(),
@@ -70,10 +78,11 @@ func resourcePostgreSQLGrantRole() *schema.Resource {
 }
 
 // resourcePostgreSQLGrantRolePlannedSQL renders the revoke/grant statements the
-// create path will run and stamps them onto planned_sql. The real attributes
-// (role, grant_role, with_admin_option) are all ForceNew, so any change to them
-// is a create/replace — the create path always revokes before granting. A diff
-// that touches only planned_sql is handled by the Update func (see above).
+// create/update path will run and stamps them onto planned_sql. role and
+// grant_role are ForceNew, so changing either is a create/replace; changing
+// with_admin_option is an in-place update. Either way the path revokes before
+// granting, so the rendered SQL is correct for both. A diff that touches only
+// planned_sql is handled by the Update func (see above).
 func resourcePostgreSQLGrantRolePlannedSQL(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
 	keys := []string{"role", "grant_role", "with_admin_option"}
 
